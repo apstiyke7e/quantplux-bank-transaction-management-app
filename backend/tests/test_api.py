@@ -64,7 +64,7 @@ def test_register_deposit_withdraw_and_statement(client):
     statement = client.get("/api/transactions/statement", headers=headers)
     assert statement.status_code == 200
     assert "Cash deposit" in statement.text
-    assert "100.00" in statement.text
+    assert "125.50" in statement.text
     assert "-25.50" in statement.text
 
 

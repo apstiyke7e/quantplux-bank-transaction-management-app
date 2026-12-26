@@ -54,7 +54,10 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.txt
       - run: pip install -r backend/requirements.txt
-      - run: python -m pytest backend/tests/test_api.py
+      - name: Run backend tests
+        env: 
+          PYTHONAPATY: backend
+        run: python -m pytest tests/test_api.py
       - name: Start services
         run: docker compose up --build --detach
       - name: Exercise the deployed stack
@@ -228,13 +231,11 @@ jobs:
             -backend-config="encrypt=true" \
             -backend-config="use_lockfile=true"
           terraform apply -auto-approve -var="aws_region=$AWS_REGION"
-          terraform output -raw instance_id >> "$GITHUB_ENV"
           echo "EC2_INSTANCE_ID=$(terraform output -raw instance_id)" >> "$GITHUB_ENV"
-          echo "APP_PUBLIC_IP=$(terraform output -raw public_ip)" >> "$GITHUB_OUTPUT"
+          echo "Application is available at http://$(terraform output -raw public_ip)" >> "$GITHUB_STEP_SUMMARY"
       - name: Wait for EC2 Systems Manager
         env:
           AWS_REGION: ${{ vars.AWS_REGION }}
-          EC2_INSTANCE_ID: ${{ env.EC2_INSTANCE_ID }}
         run: |
           for attempt in {1..60}; do
             status=$(aws ssm describe-instance-information \
@@ -252,7 +253,6 @@ jobs:
       - name: Deploy published images
         env:
           AWS_REGION: ${{ vars.AWS_REGION }}
-          EC2_INSTANCE_ID: ${{ env.EC2_INSTANCE_ID }}
         run: |
           command_id=$(aws ssm send-command \
             --document-name QuantpluxDeploy \

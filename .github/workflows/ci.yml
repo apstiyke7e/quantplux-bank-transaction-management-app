@@ -55,9 +55,7 @@ jobs:
           cache-dependency-path: backend/requirements.txt
       - run: pip install -r backend/requirements.txt
       - name: Run backend tests
-        env: 
-          PYTHONAPATY: backend
-        run: python -m pytest tests/test_api.py
+        run: cd backend && python -m pytest tests/test_api.py
       - name: Start services
         run: docker compose up --build --detach
       - name: Exercise the deployed stack

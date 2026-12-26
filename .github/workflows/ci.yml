@@ -1,4 +1,4 @@
-name: Build and publish
+name: Test, publish, and deploy
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  backend:
+  unit:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -23,7 +23,7 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.txt
       - run: pip install -r requirements.txt
-      - run: python -m pytest
+      - run: python -m pytest tests/test_security.py
 
   frontend:
     runs-on: ubuntu-latest
@@ -40,16 +40,86 @@ jobs:
       - run: npm install
       - run: npm run build
 
+  integration:
+    runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: integration-password-123
+      DATABASE_URL: postgresql+psycopg://quantplux:integration-password-123@db:5432/quantplux
+      SECRET_KEY: integration-only-secret
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: pip install -r backend/requirements.txt
+      - run: python -m pytest backend/tests/test_api.py
+      - name: Start services
+        run: docker compose up --build --detach
+      - name: Exercise the deployed stack
+        run: |
+          for attempt in {1..30}; do
+            if curl --fail --silent http://localhost:8080/health; then
+              break
+            fi
+            if [ "$attempt" -eq 30 ]; then
+              docker compose logs
+              exit 1
+            fi
+            sleep 5
+          done
+          registration=$(curl --fail --silent \
+            -H 'Content-Type: application/json' \
+            -d '{"name":"CI Customer","email":"ci@example.com","password":"integration-password-123"}' \
+            http://localhost:8080/api/auth/register)
+          token=$(python -c 'import json,sys; print(json.load(sys.stdin)["access_token"])' <<< "$registration")
+          curl --fail --silent \
+            -H "Authorization: Bearer $token" \
+            -H 'Content-Type: application/json' \
+            -d '{"amount":"10.00"}' \
+            http://localhost:8080/api/transactions/deposit
+          account=$(curl --fail --silent -H "Authorization: Bearer $token" http://localhost:8080/api/accounts/me)
+          python -c 'import json,sys; assert json.load(sys.stdin)["balance"] == "10.00"' <<< "$account"
+      - name: Stop services
+        if: always()
+        run: docker compose down --volumes
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: python -m pip install bandit pip-audit
+      - name: Scan backend code
+        run: bandit -r backend/app -ll
+      - name: Audit backend dependencies
+        run: pip-audit -r backend/requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Audit frontend dependencies
+        working-directory: frontend
+        run: |
+          npm install --package-lock-only
+          npm audit --audit-level=high
+
   publish:
     if: github.event_name == 'push' && github.repository == 'apstiyke7e/quantplux-bank-transaction-management-app'
-    needs: [backend, frontend]
+    needs: [unit, frontend, integration, security]
+    outputs:
+      published: ${{ steps.docker-creds.outputs.configured }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Check Docker Hub credentials
         id: docker-creds
         env:
-          DOCKERHUB_USERNAME: apstiyke72
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
@@ -61,7 +131,7 @@ jobs:
       - uses: docker/login-action@v3
         if: steps.docker-creds.outputs.configured == 'true'
         with:
-          username: apstiyke72
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/metadata-action@v5
         id: meta
@@ -71,6 +141,7 @@ jobs:
           tags: |
             type=ref,event=branch
             type=ref,event=tag
+            type=sha,format=long
             type=raw,value=latest,enable={{is_default_branch}}
       - uses: docker/build-push-action@v6
         if: steps.docker-creds.outputs.configured == 'true'
@@ -87,6 +158,7 @@ jobs:
           tags: |
             type=ref,event=branch
             type=ref,event=tag
+            type=sha,format=long
             type=raw,value=latest,enable={{is_default_branch}}
       - uses: docker/build-push-action@v6
         if: steps.docker-creds.outputs.configured == 'true'
@@ -95,3 +167,120 @@ jobs:
           push: true
           tags: ${{ steps.frontend-meta.outputs.tags }}
           labels: ${{ steps.frontend-meta.outputs.labels }}
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apstiyke7e/quantplux-bank-transaction-management-app' && needs.publish.outputs.published == 'true'
+    needs: [publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+      - name: Validate deployment configuration
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          PROD_SECRET_KEY: ${{ secrets.PROD_SECRET_KEY }}
+          PROD_DB_PASSWORD: ${{ secrets.PROD_DB_PASSWORD }}
+        run: |
+          test -n "$AWS_ROLE_ARN" || { echo "::error::Set the AWS_ROLE_ARN Actions secret."; exit 1; }
+          test -n "$AWS_REGION" || { echo "::error::Set the AWS_REGION Actions variable."; exit 1; }
+          test -n "$TF_STATE_BUCKET" || { echo "::error::Set the TF_STATE_BUCKET Actions variable."; exit 1; }
+          test -n "$PROD_SECRET_KEY" || { echo "::error::Set the PROD_SECRET_KEY Actions secret."; exit 1; }
+          test -n "$PROD_DB_PASSWORD" || { echo "::error::Set the PROD_DB_PASSWORD Actions secret."; exit 1; }
+      - name: Store production parameters
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          PROD_SECRET_KEY: ${{ secrets.PROD_SECRET_KEY }}
+          PROD_DB_PASSWORD: ${{ secrets.PROD_DB_PASSWORD }}
+        run: |
+          aws ssm put-parameter \
+            --name /quantplux/prod/SECRET_KEY \
+            --type SecureString \
+            --overwrite \
+            --value "$PROD_SECRET_KEY" \
+            --region "$AWS_REGION" > /dev/null
+          aws ssm put-parameter \
+            --name /quantplux/prod/POSTGRES_PASSWORD \
+            --type SecureString \
+            --overwrite \
+            --value "$PROD_DB_PASSWORD" \
+            --region "$AWS_REGION" > /dev/null
+      - name: Apply infrastructure
+        working-directory: terraform
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          terraform init \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="key=quantplux/prod.tfstate" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+          terraform apply -auto-approve -var="aws_region=$AWS_REGION"
+          terraform output -raw instance_id >> "$GITHUB_ENV"
+          echo "EC2_INSTANCE_ID=$(terraform output -raw instance_id)" >> "$GITHUB_ENV"
+          echo "APP_PUBLIC_IP=$(terraform output -raw public_ip)" >> "$GITHUB_OUTPUT"
+      - name: Wait for EC2 Systems Manager
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          EC2_INSTANCE_ID: ${{ env.EC2_INSTANCE_ID }}
+        run: |
+          for attempt in {1..60}; do
+            status=$(aws ssm describe-instance-information \
+              --filters "Key=InstanceIds,Values=$EC2_INSTANCE_ID" \
+              --query 'InstanceInformationList[0].PingStatus' \
+              --output text \
+              --region "$AWS_REGION")
+            if [ "$status" = "Online" ]; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::EC2 instance did not become available in Systems Manager."
+          exit 1
+      - name: Deploy published images
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          EC2_INSTANCE_ID: ${{ env.EC2_INSTANCE_ID }}
+        run: |
+          command_id=$(aws ssm send-command \
+            --document-name QuantpluxDeploy \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --parameters "ImageTag=sha-${GITHUB_SHA}" \
+            --query 'Command.CommandId' \
+            --output text \
+            --region "$AWS_REGION")
+          for attempt in {1..60}; do
+            status=$(aws ssm get-command-invocation \
+              --command-id "$command_id" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query Status \
+              --output text \
+              --region "$AWS_REGION" 2>/dev/null || true)
+            case "$status" in
+              Success) exit 0 ;;
+              Failed|Cancelled|TimedOut)
+                aws ssm get-command-invocation \
+                  --command-id "$command_id" \
+                  --instance-id "$EC2_INSTANCE_ID" \
+                  --query StandardErrorContent \
+                  --output text \
+                  --region "$AWS_REGION"
+                exit 1
+                ;;
+            esac
+            sleep 10
+          done
+          echo "::error::Timed out waiting for the EC2 deployment command."
+          exit 1

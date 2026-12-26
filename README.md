@@ -33,14 +33,25 @@ All application routes are prefixed with `/api`.
 
 Amounts must be positive and have at most two decimal places. Transfers and balance changes are committed with their ledger entries in a single database transaction; account rows are locked while balances change.
 
-## Docker Hub publishing
+## CI/CD and AWS deployment
 
-The GitHub Actions workflow runs tests and builds both images on pushes and pull requests. On pushes to `main` and version tags, it publishes:
+GitHub Actions runs backend unit tests, API integration tests, a Docker Compose smoke test against PostgreSQL, frontend builds, and security audits on pushes and pull requests. On pushes to `main` and version tags, it publishes:
 
 - `apstiyke72/quantplux-bank-management-app-backend`
 - `apstiyke72/quantplux-bank-management-app-frontend`
 
-Add repository Actions secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a Docker Hub access token). Publishing is skipped with a warning when these secrets are absent. Configure a strong `SECRET_KEY` and unique PostgreSQL credentials for every deployed environment.
+Images are tagged with the branch or version and the full commit SHA. Add repository Actions secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a Docker Hub access token). Publishing is skipped with a warning when these secrets are absent.
+
+Successful image publishing from `main` is followed by a Terraform deployment to an EC2 instance in the AWS account's default VPC. The instance accepts HTTP on port 80 and is managed through AWS Systems Manager; SSH access is not opened. The Terraform configuration is in `terraform/`.
+
+Before enabling deployments:
+
+1. Create an S3 bucket for Terraform state, with versioning, default encryption, and public access blocked. The workflow uses the S3 lock file feature, so the runner role needs access to the state object and its `.tflock` object.
+2. Configure GitHub OIDC in AWS and create a role trusted only for this repository's `main` branch. Grant that role the permissions Terraform needs to manage the VPC security group, EC2 instance, IAM role/profile/policies, and SSM deployment document, plus `ssm:PutParameter`, `ssm:SendCommand`, `ssm:GetCommandInvocation`, and `ssm:DescribeInstanceInformation`. Restrict the trust policy to `repo:apstiyke7e/quantplux-bank-transaction-management-app:ref:refs/heads/main`.
+3. Set repository Actions variables `AWS_REGION` and `TF_STATE_BUCKET`, and secrets `AWS_ROLE_ARN`, `PROD_SECRET_KEY`, and `PROD_DB_PASSWORD`. Use a unique strong application key and database password for production.
+4. Keep the Docker Hub username and token secrets configured so the `main` images are published before deployment.
+
+The workflow stores production values as encrypted SSM parameters. Terraform state is held in the pre-created S3 bucket; the S3 backend lock file protects concurrent applies. The deployment does not run on pull requests or version-tag pushes.
 
 ## Local checks
 
